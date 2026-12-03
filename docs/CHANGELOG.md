@@ -1,5 +1,7 @@
 # Changelog
 
+这里记录用户能感受到的功能、修复、兼容性和安全变化。最新发布内容与安装产物见 [GitHub Releases](https://github.com/lishengshang/niri-clip/releases)。
+
 ## Unreleased
 
 ## v0.7.0 - 2026-11-27

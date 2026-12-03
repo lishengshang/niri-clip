@@ -1,128 +1,83 @@
-# 安全审计检查项清单（Phase 3 / 任务 3.5）
+# 安全审计与复核
 
-> 文件权限和 systemd 沙箱审计基于 2026-09-26 的 `5b413cd`。捕获与原生窗口日志于 2026-11-21 复核。
+本记录覆盖本地文件权限、捕获与 GUI 日志、桌面通知和 systemd 用户服务。历史库、图片及导出含明文。过滤与权限降低误捕获和跨用户访问的风险，能访问当前账户或备份的进程仍可读取历史。[当前使用说明](../README.md#配置与数据) · [加密历史方案](ADR.md#adr-006)
 
-## ① 文件权限核查
+## ① 文件权限
 
-原则：库/导出/图片等承载条目明文的文件 0600，承载目录 0700。统一入口
-`store::tighten_dir_perms` / `tighten_file_perms`（`store/mod.rs`），调用点全覆盖：
+| 对象 | 权限与复核要点 |
+|---|---|
+| 状态目录、数据库 | 打开数据库时尝试将状态目录收紧到 `0700`、数据库收紧到 `0600`。在同次捕获中一起检查 SQLite 的 WAL/SHM 文件。[存储连接](../crates/niri-clip-core/src/store/mod.rs) |
+| 图片目录与载荷 | 目录收紧为 `0700`，图片临时文件创建时使用 `0600`，写完后发布到图片目录。[图片入库实现](../crates/niri-clip-core/src/store/mod.rs) |
+| NDJSON 和 SQLite 导出 | 在目标目录中创建 `0600` 临时文件，缺失的父目录按 `0700` 创建。已有父目录保留其权限，已有目标路径报错。[备份实现](../crates/niri-clip-core/src/backup.rs) |
+| 文本指纹迁移快照 | v3→v4 迁移前保留受限的 SQLite 快照，复核权限时将它作为数据库副本检查。[迁移实现](../crates/niri-clip-core/src/migrate.rs) |
+| 锁文件、`pending_delete`、`current` | 位于私有状态目录，记录锁、条目 ID 和时间戳或内容指纹。用户服务通过 `UMask=0077` 收紧服务中新建的文件，一次性 CLI 路径的实际模式还取决于调用者的 umask。 |
 
-| 对象 | 期望 | 实现点 | 结论 |
-|---|---|---|---|
-| `state/`（db 父目录） | 0700 | `connect()`（store/mod.rs:47）；migrate.rs:27/286 | ✅ |
-| `state/db.sqlite`（含 -wal/-shm） | 0600 | `connect()`（store/mod.rs:57）；WAL/SHM 由 SQLite 保证与主库同权限 | ✅ |
-| `state/images/` | 0700 | 主插入（store/mod.rs:275）+ import（backup.rs:311） | ✅ |
-| `state/images/{id}.bin` | 0600 | `.tmp-` 先写再原子 rename 后收紧：主插入（store/mod.rs:295）+ import（backup.rs:316） | ✅ |
-| export NDJSON（`--sqlite` 快照同） | 0600 | backup.rs:98/195（父目录 0700：94/189）；注意 `File::create` 默认 0644，收紧紧随其后 | ✅ |
-| blake3 迁移快照 | 0600 | migrate.rs:292 | ✅ |
-| `state/{name}.lock`（flock） | 0644（默认） | `OpenOptions` 无 mode（single_instance.rs:32） | ⚠️ 观察项 O1 |
-| `state/pending_delete` | 0644（默认） | `fs::write`（confirm.rs:68） | ⚠️ 观察项 O2 |
+权限复核使用源码构建的 CLI 和合成数据，并由 Python 建立独立的临时 XDG 目录。命令输出应分别为目录 `0700`、文件 `0600`。
 
-**观察项处置**：O1/O2 文件内容均为非敏感（flock 文件空、pending_delete 仅
-`<id> <毫秒时间戳>`），且父目录 0700 已阻断其他用户访问，**不构成缺陷**。
-daemon 路径由 §③ `UMask=0077` 一并收为 0600；非 daemon 的一次性 CLI 路径
-保持现状（同用户会话内无更高权限读者）。
+```sh
+cargo build --locked -p niri-clip
+python3 - <<'PY'
+import os
+import subprocess
+import tempfile
+from pathlib import Path
 
-## ② 日志脱敏审计
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    env = dict(os.environ, XDG_STATE_HOME=str(root / 'state'),
+               XDG_CONFIG_HOME=str(root / 'config'), XDG_CACHE_HOME=str(root / 'cache'))
+    cli = 'target/debug/niri-clip'
+    backup = root / 'backup/history.ndjson'
+    subprocess.run([cli, 'store'], env=env, input=b'audit sample', check=True)
+    subprocess.run([cli, 'export', backup], env=env, check=True)
+    state = root / 'state/niri-clip'
+    for path in (state, state / 'db.sqlite', backup.parent, backup):
+        print(f'{path.stat().st_mode & 0o777:04o} {path.relative_to(root)}')
+PY
+cargo test --locked -p niri-clip-core export_preserves_existing_targets_and_directory_permissions
+```
 
-日志和桌面通知只记录事件名、状态、尺寸、路径或条目 ID。CLI 查询、预览及导出命令按调用者请求输出内容。
+## ② 日志与通知
 
-| 路径 | 复核结果 | 回归测试 |
+| 路径 | 审计结论 | 回归验证 |
 |---|---|---|
-| `store` 的未知二进制输入 | 旧实现会把可读前缀写入 stderr，现仅记录字节数 | `non_utf8_diagnostic_contains_only_the_size` |
-| GUI 的 `NIRI_CLIP_DEBUG` | 旧实现会展开按键、查询字符串和整批提交给 GUI 的条目，现仅记录消息名及选中项标识 | `debug_events_omit_keys_queries_and_history` |
-| 捕获通知 | 正常入库保持静默，超限通知只报限额 | `crates/niri-clip/tests/notify_redaction.rs` |
+| `store` 的未知二进制输入 | stderr 仅记录载荷大小 | `non_utf8_diagnostic_contains_only_the_size` |
+| GUI 的 `NIRI_CLIP_DEBUG` | 事件日志保留消息名和选中 ID，省略按键值、搜索词与条目内容 | `debug_events_omit_keys_queries_and_history` |
+| 捕获通知 | 正常入库保持静默，超限通知只报限额 | [通知测试](../crates/niri-clip/tests/notify_redaction.rs) |
 
-复核命令为 `cargo test --locked`。这些用例使用合成数据。
+用 `cargo test --locked` 复核这些合成数据用例。命令显式请求的查询、预览和导出会输出内容，分享命令输出前应按历史数据处理。
 
-## ③ systemd user 单元沙箱加固
+## ③ systemd 用户服务沙箱
 
-**基线**（加固前，可复现）：
+[服务模板](../assets/niri-clip.service)是生效指令的来源。用户服务及其子进程需要访问 Wayland socket 和通知总线。单元只放行 `AF_UNIX`，限制系统调用、命名空间和设备权限，将用户目录设为只读，由 `StateDirectory=niri-clip` 为历史目录提供写入例外。用户级 `StateDirectory=` 要求 systemd ≥248，并随用户管理器的 `XDG_STATE_HOME` 解析路径。
 
-```
-systemd-analyze security --offline=true assets/niri-clip.service   # systemd ≥253
-→ Overall exposure level: 9.4 UNSAFE
-```
+| 取舍 | 结论 |
+|---|---|
+| `StateDirectory=` | 由 systemd 创建状态目录并授予写入权限，避免引入必须事先存在的硬编码路径 |
+| `IPAddressDeny=`、`PrivateNetwork=` | 当时环境的用户管理器因缺少管理 IP 防火墙所需权限而警告。服务采用 `RestrictAddressFamilies=AF_UNIX` 约束 socket 类型 |
+| `PrivateUsers=` | 待独立验证。UID 映射可能与 Wayland 合成器核对连接身份的逻辑冲突 |
+| `ProtectProc=`、`MemoryDenyWriteExecute=` 等强化项 | 保留为逐项复测候选，当前服务模板记录实际启用的指令 |
 
-主要扣分：CapabilityBoundingSet 全空（0.5）、PrivateNetwork（0.5）、
-SystemCallFilter 全空（~1.5）、PrivateUsers/PrivateTmp（0.4）、IPAddressDeny
-（0.2）、UMask（0.1，"服务新建文件默认全局可读"）等。
+### 审计结果
 
-**核心档指令**（已落地 `assets/niri-clip.service`，零功能风险，`niri-clip
-daemon` 只需 AF_UNIX + 读写自身 state）：
+- 加固前的单元来自 `5b413cd`。2026-10-06 收尾记录中的离线分数是 **9.4 → 1.9**，2026-10-21 的离线记录仍为 1.9。2026-12-03 用下方命令在 Arch Linux、systemd 262.2 上复核，结果同为 **9.4 → 1.9**。
+- 2026-10-06 收尾记录中的用户会话得分为 **1.6**。当时以 drop-in 验证 Wayland 捕获和状态路径，未观察到 seccomp 或 EPERM 错误。离线检查按系统单元计算的部分条目与用户管理器运行结果不同，分数只在同一口径内比较。
+- 捕获和 GUI 日志于 2026-11-21 复核。上述历史实机记录覆盖当时的 Wayland 路径，X11 实际应用验收另见[路线图](ROADMAP.md#当前里程碑v10)。
 
-```ini
-UMask=0077
-NoNewPrivileges=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectSystem=strict
-ProtectHome=read-only
-StateDirectory=niri-clip
-CapabilityBoundingSet=
-RestrictAddressFamilies=AF_UNIX
-RestrictNamespaces=true
-RestrictRealtime=true
-RestrictSUIDSGID=true
-LockPersonality=true
-ProtectClock=true
-ProtectHostname=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectKernelLogs=true
-ProtectControlGroups=true
-SystemCallFilter=@system-service
-SystemCallFilter=~@resources
-SystemCallErrorNumber=EPERM
+### 复核命令
+
+```sh
+python3 - <<'PY'
+import subprocess
+import tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as temp:
+    baseline = Path(temp) / 'niri-clip.service'
+    baseline.write_bytes(subprocess.check_output(['git', 'show', '5b413cd:assets/niri-clip.service']))
+    for unit in (baseline, Path('assets/niri-clip.service')):
+        subprocess.run(['systemd-analyze', 'security', '--offline=true', unit], check=True)
+PY
 ```
 
-**实测结果（2026-09-26，离线 `--offline` + 真机 drop-in 双口径）**：
-`9.4 UNSAFE → 1.9 OK`（离线）；真机运行中单元（`systemd-analyze --user
-security niri-clip.service`）**1.6 OK**。真机 drop-in 实测：daemon 在沙箱内
-正常启动、wl-paste 捕获链路正常、无 seccomp/EPERM 错误，db 路径与
-StateDirectory 解析一致。
-
-**IPAddressDeny 已删除（真机发现）**：user manager 下该指令不生效——
-systemd 启动即警告 "configures an IP firewall, but not running as root"
-（IP firewall 需 root）。实际网络防线由 `RestrictAddressFamilies=AF_UNIX`
-承担（seccomp 层，user unit 生效，daemon 连 wayland/dbus 实测正常）。
-
-剩余扣分构成该服务的结构性地板，不再追求：AF_UNIX（wayland 必需）、
-ProtectHome read-only（state 在 home 下）、PrivateNetwork/PrivateUsers
-（强化档）、ProtectProc/ProcSubset/MemoryDenyWriteExecute（强化档）、
-DeviceAllow char-rtc:r（PrivateDevices 默认白名单，只读时钟）、User=/
-RootDirectory（`--offline` 按 system 上下文口径误判，user manager 实机
-不计）。可选再拿分项（收益 ≤0.4，未采用）：`SystemCallArchitectures=
-native`、`SystemCallFilter=~@privileged`（会把 @chown 一并禁掉，收益
-0.2，真机验证后可加）。
-
-关键取舍：
-
-- **`StateDirectory=niri-clip`** 而非手写 `ReadWritePaths=`：user manager 下
-  解析为 `$XDG_STATE_HOME/niri-clip`（默认 `~/.local/state/niri-clip`），
-  **目录不存在时自动创建**并纳入读写白名单，规避 `ReadWritePaths=` 指向
-  不存在路径导致单元启动失败的坑，且用户自定义 `XDG_STATE_HOME` 自动跟随。
-  要求 systemd ≥248（user manager 支持 StateDirectory=）
-- **`PrivateNetwork=true` 不采用**：daemon 与其子进程（wl-paste/wl-copy/
-  notify-send）确无网络需求，但独立 netns 对子进程行为的隔离收益为零；
-  网络防线由 `RestrictAddressFamilies=AF_UNIX` 承担（`IPAddressDeny` 在
-  user manager 下不生效，已删除，见上）
-- **`PrivateUsers` 不采用**：wayland compositor 侧普遍用 SO_PEERCRED 校验
-  client uid，映射 uid 可能被 niri 拒绝连接——归入强化档真机验证后再议
-
-**强化档**（须真机逐项验证后再开，默认不开）：
-
-```ini
-MemoryDenyWriteExecute=true   # Rust 静态码无 JIT，理论兼容；真机验证
-ProtectProc=invisible
-PrivateUsers=true             # ⚠ wayland SO_PEERCRED uid 校验风险，见上
-```
-
-**验收**（ROADMAP 3.5）：
-
-1. 离线评分：`systemd-analyze security --offline=true assets/niri-clip.service`
-   ✅ 已达标：**9.4 → 1.9 OK**（目标 ≤3.0；2026-10-21 复测仍为 1.9）
-2. 真机（用户执行）：重装 service 后 `systemctl --user daemon-reload &&
-   systemctl --user restart niri-clip`，确认捕获/粘贴/通知链路正常，再跑
-   `systemd-analyze security niri-clip.service` 记录实机分
-3. 回滚：指令块整体删除即恢复原状，无状态残留
+使用支持 `--offline` 的 systemd 版本。已安装的测试单元可另用 `systemd-analyze --user security niri-clip.service` 检查。桌面实测用隔离会话、合成内容和测试单元，覆盖捕获、重新复制、超限通知和状态目录解析。
