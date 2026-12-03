@@ -92,13 +92,6 @@ enable_image_preview = true
 
 导出需要新文件路径，以保留已有数据库和备份。导入前可运行 `niri-clip import history.ndjson --dry-run` 检查内容和预计新增条数，预检不会创建或迁移数据库。
 
-## 开发
+## 项目资料
 
-```sh
-cargo fmt --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
-cargo bench --locked -p niri-clip-core --bench store
-```
-
-构建与查询基准、进程开销和大库测试命令见[架构与性能](docs/ARCHITECTURE.md)。版本变化见[更新记录](docs/CHANGELOG.md)。本项目采用 [MIT 许可证](LICENSE)。
+构建、验证和提交见[贡献指南](CONTRIBUTING.md)。版本变化和当前计划分别见[更新日志](docs/CHANGELOG.md)与[路线图](docs/ROADMAP.md)。实现、决策、安全审计和基准见[技术文档](docs/README.md)。本项目采用 [MIT 许可证](LICENSE)。
